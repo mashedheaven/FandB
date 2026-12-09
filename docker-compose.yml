@@ -1,0 +1,80 @@
+# Contained software-in-the-loop virtual restaurant.
+#   docker compose up -d --build
+#   docker compose run --rm runner --scenario normal_lunch --policy hub --scale 10
+# Employee app / board / manager: http://localhost:8000
+x-py: &py
+  build: .
+  image: kitchen-hub:dev
+  restart: unless-stopped
+  environment: &env
+    CLOCK_MODE: remote
+    CLOCK_URL: http://clock:8001
+    HUB_URL: http://hub:8000
+    GRAB_URL: http://mock-grab:8002
+    FOODPANDA_URL: http://mock-foodpanda:8003
+    WEBHOOK_TOKEN: sil-webhook-secret
+    SEED: "1"
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: kitchen
+      POSTGRES_PASSWORD: kitchen
+      POSTGRES_DB: kitchen
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U kitchen"]
+      interval: 2s
+      retries: 30
+
+  clock:
+    <<: *py
+    command: uvicorn sil.clock_service:app --host 0.0.0.0 --port 8001
+    ports: ["8001:8001"]
+
+  hub:
+    <<: *py
+    command: uvicorn hub.app:app --host 0.0.0.0 --port 8000
+    environment:
+      <<: *env
+      DATABASE_URL: postgresql://kitchen:kitchen@postgres:5432/kitchen
+      POLICY: hub
+    depends_on:
+      postgres: { condition: service_healthy }
+      clock: { condition: service_started }
+    ports: ["8000:8000"]
+
+  mock-grab:
+    <<: *py
+    command: uvicorn sil.mock_grab:app --host 0.0.0.0 --port 8002
+    environment: { <<: *env, DUPLICATE_WEBHOOK_RATE: "0.05" }
+    ports: ["8002:8002"]
+
+  mock-foodpanda:
+    <<: *py
+    command: uvicorn sil.mock_foodpanda:app --host 0.0.0.0 --port 8003
+    environment: { <<: *env, DUPLICATE_WEBHOOK_RATE: "0.05" }
+    ports: ["8003:8003"]
+
+  order-gen:
+    <<: *py
+    command: uvicorn sil.order_gen:app --host 0.0.0.0 --port 8004
+    ports: ["8004:8004"]
+
+  staff-sim:
+    <<: *py
+    command: uvicorn sil.staff_sim:app --host 0.0.0.0 --port 8005
+    environment: { <<: *env, ACK_DELAY: "3", TASK_SIGMA: "0.25", ERROR_RATE: "0.02", MISSED_TAP: "0.03" }
+    ports: ["8005:8005"]
+
+  runner:
+    <<: *py
+    restart: "no"
+    profiles: ["tools"]
+    entrypoint: ["python", "-m", "sil.runner"]
+    environment: { <<: *env, ORDERGEN_URL: "http://order-gen:8004", STAFF_URL: "http://staff-sim:8005" }
+    volumes: ["./reports:/srv/reports"]
+
+volumes:
+  pgdata:

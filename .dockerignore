@@ -1,0 +1,8 @@
+.venv
+.git
+**/node_modules
+employee-app/dist
+data
+reports
+.run
+**/__pycache__
