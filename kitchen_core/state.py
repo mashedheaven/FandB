@@ -12,8 +12,9 @@ import itertools
 from collections import defaultdict
 from typing import Callable, Iterable, Optional
 
+from .holding import HoldingBin
 from .menu import TaskGraphBuilder
-from .models import Assignment, Equipment, Order, OrderStatus, Task, TaskState, Worker
+from .models import Assignment, Channel, Equipment, Order, OrderStatus, Task, TaskState, Worker
 from .policy import PolicyConfig, get_policy
 from .predict import Predictor, SpeedFactorEstimator, remaining_task_sec
 
@@ -31,6 +32,7 @@ class KitchenState:
         builder: TaskGraphBuilder | None = None,
         predictor: Predictor | None = None,
         sink: EventSink | None = None,
+        holding: dict[str, HoldingBin] | None = None,
     ):
         self.workers: dict[str, Worker] = {w.id: w for w in workers}
         self.equipment: dict[str, Equipment] = {e.type: e for e in equipment}
@@ -47,6 +49,8 @@ class KitchenState:
         self._sinks: list[EventSink] = [sink] if sink else []
         self.reassignments = 0
         self.declined: dict[tuple[str, str], float] = {}   # (worker, task) -> until
+        self.holding: dict[str, HoldingBin] = holding or {}
+        self._prep_seq = itertools.count(1)
 
     # ------------------------------------------------------------------ events
     def add_sink(self, sink: EventSink) -> None:
@@ -101,7 +105,7 @@ class KitchenState:
                     if t.equipment in self.equipment:
                         self.equipment[t.equipment].in_use = max(0, self.equipment[t.equipment].in_use - 1)
                 if t.state == TaskState.ASSIGNED:
-                    self._unassign(t)
+                    self._unassign(t, now)
                 t.state = TaskState.DONE
                 self.active.discard(t.id)
         self.emit("order_cancelled", now, order_id=order_id)
@@ -191,6 +195,7 @@ class KitchenState:
             t.assigned_to = w.id
             t.batch_id = batch_id
             t.micro = a.micro
+            self._reserve(t, now)
         if lead.equipment and lead.equipment in self.equipment:
             self.equipment[lead.equipment].in_use += 1
         if a.micro:
@@ -200,11 +205,36 @@ class KitchenState:
         self.emit("task_assigned", now, worker_id=w.id, task_ids=a.task_ids, reason=a.reason,
                   score=a.score if a.score != float("inf") else 1e9, micro=a.micro)
 
-    def _unassign(self, t: Task) -> None:
+    def _reserve(self, t: Task, now: float) -> None:
+        if t.consumes and not t.reserved:
+            for item, q in t.consumes.items():
+                b = self.holding.get(item)
+                if b is not None:
+                    b.take(q, now)
+            t.reserved = True
+
+    def _release(self, t: Task, now: float) -> None:
+        if t.reserved:
+            for item, q in t.consumes.items():
+                b = self.holding.get(item)
+                if b is not None:
+                    b.give_back(q, now)
+            t.reserved = False
+
+    def stock_ok(self, t: Task, reserved: dict[str, float] | None = None) -> bool:
+        """Enough prepared stock (pearls, tea...) for this task, net of ``reserved``."""
+        for item, q in t.consumes.items():
+            b = self.holding.get(item)
+            if b is not None and b.qty - (reserved or {}).get(item, 0.0) + 1e-9 < q:
+                return False
+        return True
+
+    def _unassign(self, t: Task, now: float | None = None) -> None:
         w = self.workers.get(t.assigned_to or "")
         group = self.group_of(t)
         for tid in group:
             g = self.tasks[tid]
+            self._release(g, now if now is not None else (g.ready_at or 0.0))
             g.state = TaskState.READY
             g.assigned_to = None
             g.batch_id = None
@@ -305,7 +335,10 @@ class KitchenState:
                     and all(self.tasks[x].state == TaskState.DONE for x in o.task_ids)):
                 o.status = OrderStatus.READY
                 o.ready_at = now
-                ready_orders.append(o.id)
+                if o.channel.is_internal:
+                    self._prep_done(o, now)
+                else:
+                    ready_orders.append(o.id)
         self.emit("task_done", now, task_ids=group)
         for oid in ready_orders:
             o = self.orders[oid]
@@ -325,6 +358,7 @@ class KitchenState:
         t.ready_at = now
         t.assigned_to = None
         t.batch_id = None
+        t.reserved = False          # a remade cup needs its toppings again
         t.started_at = t.done_at = t.hands_done_at = t.machine_until = None
         for s in self.successors.get(task_id, []):
             self.tasks[s].state = TaskState.BLOCKED
@@ -338,7 +372,7 @@ class KitchenState:
             return False
         for tid in self.group_of(t):
             self.declined[(worker_id, tid)] = now + block_for
-        self._unassign(t)
+        self._unassign(t, now)
         self.emit("task_declined", now, worker_id=worker_id, task_id=task_id)
         return True
 
@@ -353,7 +387,7 @@ class KitchenState:
             # hand back anything assigned but not started
             for tid in [w.current_task_id, *w.paused_task_ids]:
                 if tid and self.tasks[tid].state == TaskState.ASSIGNED:
-                    self._unassign(self.tasks[tid])
+                    self._unassign(self.tasks[tid], now)
         self.emit("worker_active", now, worker_id=worker_id, active=active)
 
     def set_equipment_down(self, eq_type: str, down: bool, now: float) -> None:
@@ -366,6 +400,63 @@ class KitchenState:
             e = self.equipment[eq_type]
             e.capacity = max(0, e.capacity + delta)
             self.emit("equipment", now, type=eq_type, capacity=e.capacity)
+
+    # ------------------------------------------------------------------ holding bins / prep
+    def open_prep(self, item: str) -> list[Order]:
+        return [o for o in self.orders.values()
+                if o.prep_bin == item and o.status in (OrderStatus.QUEUED, OrderStatus.COOKING)]
+
+    def check_holding(self, now: float) -> list[Order]:
+        """Expire old portions and create prep orders per the policy. Returns new prep orders."""
+        created = []
+        for b in self.holding.values():
+            wasted = b.expire(now)
+            if wasted > 0:
+                self.emit("holding_expired", now, item=b.item, wasted=wasted)
+            open_ = self.open_prep(b.item)
+            tte = b.time_to_empty(now)
+            note = f"{b.label}: {b.qty:.0f} left" + (f", out in ~{tte/60:.0f} min" if tte != float("inf") else "")
+            for o in open_:
+                o.note = note
+            if b.needs_prep(now, self.policy.prep_mode, len(open_), self.policy.prep_buffer):
+                created.append(self._create_prep(b, now, tte, note))
+        return created
+
+    def _create_prep(self, b: HoldingBin, now: float, tte: float, note: str) -> Order:
+        n = next(self._prep_seq)
+        due = now + (min(tte, 4 * 3600.0) if tte != float("inf") else 4 * 3600.0)
+        o = Order(f"prep-{b.item}-{n}", Channel.PREP, [], now, due, weight=self.policy.prep_weight,
+                  short_code=f"P{n}", prep_bin=b.item, note=note)
+        tasks = self.builder.build_prep(o, b.prep)
+        self.orders[o.id] = o
+        for t in tasks:
+            self.tasks[t.id] = t
+            self.active.add(t.id)
+            t.pred_p50 = t.std_sec
+            if t.state == TaskState.READY:
+                t.ready_at = now
+            for p in t.preds:
+                self.successors[p].append(t.id)
+        self._predict(o, now)
+        self.emit("prep_created", now, order_id=o.id, item=b.item, qty=b.qty, note=note)
+        return o
+
+    def _prep_done(self, o: Order, now: float) -> None:
+        b = self.holding.get(o.prep_bin or "")
+        if b is not None:
+            b.add_batch(now)
+        o.status = OrderStatus.PICKED_UP
+        o.picked_up_at = now
+        self.emit("prep_done", now, order_id=o.id, item=o.prep_bin, qty=b.qty if b else None)
+
+    def tick(self, now: float) -> list[str]:
+        """Periodic housekeeping: finish equipment timers, expire stock, trigger prep."""
+        ready = self.finalize_due(now)
+        self.check_holding(now)
+        return ready
+
+    def holding_stats(self, now: float) -> dict:
+        return {k: b.snapshot(now) for k, b in self.holding.items()}
 
     # ------------------------------------------------------------------ views
     def worker_queue(self, worker_id: str) -> list[Task]:

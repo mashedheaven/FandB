@@ -27,7 +27,7 @@ STAFF_URL = __import__("os").environ.get("STAFF_URL", "http://localhost:8005")
 ORDERGEN_URL = __import__("os").environ.get("ORDERGEN_URL", "http://localhost:8004")
 
 COMPARE = ["instore_wait_mean", "instore_wait_p95", "delivery_late_mean", "rider_wait_mean",
-           "food_idle_mean", "delivery_e2e_mean", "small_order_wait_mean"]
+           "food_idle_mean", "delivery_e2e_mean", "small_order_wait_mean", "pearls_empty_min", "portions_wasted"]
 
 
 def wait_for(url: str, timeout: float = 60.0) -> None:
@@ -149,9 +149,22 @@ def main(argv=None):
               f"rider wait (platform view) {f(grab['rider_wait_mean'])} s",
               f"- foodpanda: {fp['accepted']} accepted, {fp['duplicates_sent']} duplicate webhooks, "
               f"rider wait (platform view) {f(fp['rider_wait_mean'])} s",
-              f"- bots: " + ", ".join(f"{w}: {b['tasks']} tasks, {b['reconnects']} reconnects, {b['replayed']} replayed"
-                                     for w, b in staff["bots"].items()),
-              "", "Checks: " + ", ".join(f"{k}={'PASS' if v else 'FAIL'}" for k, v in checks.items()), ""]
+              f"- bots: " + ", ".join(f"{w}{' (glasses)' if b.get('glass') else ''}: {b['tasks']} tasks, "
+                                     f"{b['reconnects']} reconnects, {b['replayed']} replayed"
+                                     for w, b in staff["bots"].items())]
+    bots = staff["bots"].values()
+    made = sum(b.get("wrong_cup_made", 0) for b in bots)
+    if made or any(b.get("glass") for b in bots):
+        caught = sum(b.get("wrong_cup_caught", 0) for b in bots)
+        shipped = sum(b.get("wrong_cup_shipped", 0) for b in bots)
+        g = hub_m.get("glass") or {}
+        lines += ["", "## Smart-glasses cup check", "",
+                  f"- wrong cups picked up by bots: {made} -> caught by the camera check: {caught}, "
+                  f"went out wrong: {shipped}",
+                  f"- hub: {g.get('verified_done', 0)} steps verified by camera, {g.get('unverified_done', 0)} unverified, "
+                  f"{g.get('wrong_cup_caught', 0)} wrong-cup blocks, {g.get('overrides', 0)} overrides, "
+                  f"{g.get('auto_start', 0)} hands-free starts, {g.get('cups_seen', 0)} cup sightings"]
+    lines += ["", "Checks: " + ", ".join(f"{k}={'PASS' if v else 'FAIL'}" for k, v in checks.items()), ""]
     md = "\n".join(lines)
     stem.with_suffix(".md").write_text(md)
     print(md)

@@ -18,6 +18,7 @@ Environment:
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 import contextlib
 import hashlib
 import json
@@ -33,16 +34,17 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from kitchen_core.boba import modifiers_to_mods
 from kitchen_core.clock import RemoteClock, make_clock
 from kitchen_core.dispatch import next_up
-from kitchen_core.inventory import default_inventory
-from kitchen_core.menu import DEFAULT_MENU, expand_combo
+from kitchen_core.menu import TaskGraphBuilder, expand_combo
 from kitchen_core.metrics import clean, order_metrics
 from kitchen_core.models import Channel, Order, OrderItem, OrderStatus, TaskState, Worker
 from kitchen_core.policy import PRESETS, get_policy
-from kitchen_core.scenarios import SCENARIOS, get_scenario, promise_offset
+from kitchen_core.scenarios import SCENARIOS, get_scenario
 from kitchen_core.state import KitchenState
 
+from .glass import GlassService
 from .platforms import PlatformClient
 from .store import EventStore
 
@@ -67,19 +69,34 @@ class Hub:
         self.board_sockets: set[WebSocket] = set()
         self.last_seen: dict[str, float] = {}
         self._last_push: dict[Any, str] = {}
+        self.glass = GlassService(self)
         self.reset(os.environ.get("SCENARIO", "normal_lunch"), os.environ.get("POLICY", "hub"))
 
     # ------------------------------------------------------------------ lifecycle
     def reset(self, scenario: str = "normal_lunch", policy: str = "hub", overrides: dict | None = None,
               humans: list[str] | None = None, bots: bool = True) -> None:
         sc = get_scenario(scenario)
+        self.scenario = sc
         roster = sc.roster()
         for w in roster:
             w.bot = bots and w.id not in set(humans or [])
         self.scenario_name, self.policy_name = scenario, policy
-        self.state = KitchenState(roster, sc.equipment(), get_policy(policy, **(overrides or {})))
+        self.menu = sc.menu_items()
+        self.shop = sc.shop
+        self.start_hour = sc.start_hour
+        self.stations = sc.stations()
+        self.state = KitchenState(roster, sc.equipment(), get_policy(policy, **(overrides or {})),
+                                  builder=TaskGraphBuilder(self.menu), holding=sc.holding(self.now()))
         self.state.add_sink(self._sink)
-        self.inventory = default_inventory()
+        self.station_equipment: dict[str, set[str]] = {}
+        templates = [t for m in self.menu.values() for t in m.task_list(m.default_mods)]
+        templates += [t for b in self.state.holding.values() for t in b.prep]
+        for t in templates:
+            if t.equipment:
+                self.station_equipment.setdefault(t.station, set()).add(t.equipment)
+        self.inventory = sc.inventory()
+        self.feed: deque = deque(maxlen=20)
+        self.glass.reset()
         self.records: dict[str, dict] = {}
         self.ext: dict[tuple[str, str], str] = {}
         self.reasons: dict[str, str] = {}
@@ -114,38 +131,54 @@ class Hub:
         self._seq += 1
         return f"o{self._seq}", f"{self._seq % 1000:03d}"
 
-    def create_order(self, channel: Channel, items: list[tuple[str, int]], external_id: Optional[str] = None,
+    def create_order(self, channel: Channel, items: list[tuple], external_id: Optional[str] = None,
                      rider_eta_offset: Optional[float] = None, promise_sec: Optional[float] = None) -> Order:
+        """``items``: (menu_id, qty) or (menu_id, qty, mods). Lines with mods stay separate cups."""
         now = self.now()
         if external_id and (channel.value, external_id) in self.ext:
             return self.state.orders[self.ext[(channel.value, external_id)]]   # idempotent (platform retries)
-        expanded: dict[str, int] = {}
-        for mid, q in items:
+        plain: dict[str, int] = {}
+        custom: list[OrderItem] = []
+        for it in items:
+            mid, q = it[0], int(it[1])
+            mods = dict(it[2]) if len(it) > 2 and it[2] else {}
             for m in expand_combo(mid):
-                if m not in DEFAULT_MENU:
+                if m not in self.menu:
                     raise HTTPException(422, f"unknown menu item {m!r}")
-                expanded[m] = expanded.get(m, 0) + q
-        if any(m in self.unavailable or not self.inventory.can_make(m, q) for m, q in expanded.items()):
+                if mods or self.menu[m].recipe:
+                    custom.append(OrderItem(m, q, mods))
+                else:
+                    plain[m] = plain.get(m, 0) + q
+        order_items = [OrderItem(m, q) for m, q in sorted(plain.items())] + custom
+        demand: dict[str, int] = {}
+        for oi in order_items:
+            demand[oi.menu_id] = demand.get(oi.menu_id, 0) + oi.qty
+        if any(m in self.unavailable or not self.inventory.can_make(m, q) for m, q in demand.items()):
             self.rejected += 1
-            self._sink("order_rejected", now, {"channel": channel.value, "external_id": external_id, "items": expanded})
+            self._sink("order_rejected", now, {"channel": channel.value, "external_id": external_id, "items": demand})
             raise HTTPException(409, "item unavailable (86'd)")
-        for m, q in expanded.items():
+        for m, q in demand.items():
             self.inventory.consume(m, q)
         oid, code = self._next_id()
-        n_units = sum(expanded.values())
-        order_items = [OrderItem(m, q) for m, q in sorted(expanded.items())]
+        n_units = sum(demand.values())
         if channel.is_delivery:
             eta = now + (rider_eta_offset if rider_eta_offset is not None else 600.0)
             order = Order(oid, channel, order_items, now, eta - self.state.policy.handoff_buffer,
                           rider_eta=eta, external_id=external_id, short_code=code)
         else:
-            order = Order(oid, channel, order_items, now, now + (promise_sec or promise_offset(n_units)),
+            order = Order(oid, channel, order_items, now, now + (promise_sec or self.scenario.promise(n_units)),
                           external_id=external_id, short_code=code)
         self.state.submit(order, now)
         if external_id:
             self.ext[(channel.value, external_id)] = oid
         self.records[oid] = {"id": oid, "delivery": channel.is_delivery, "channel": channel.value, "n_units": n_units,
                              "placed": now, "due": order.due_at, "ready": None, "pickup": None, "rider_arrival": None}
+        entry = {"code": code, "order_id": oid, "channel": channel.value, "cups": n_units, "t": now,
+                 "due_at": order.due_at, "lines": [u["summary"] for u in order.units][:6]}
+        self.feed.append(entry)
+        noun = "drink" if self.shop == "boba" else "item"
+        self.glass.events.append({"type": "event", "event": "new_order", **entry,
+                                  "speak": f"New {channel.value} order {code}: {n_units} {noun}{'s' if n_units != 1 else ''}"})
         self._check_availability()
         return order
 
@@ -156,6 +189,8 @@ class Hub:
     def _on_ready(self, order_ids: list[str]) -> None:
         for oid in order_ids:
             o = self.state.orders[oid]
+            if oid not in self.records:
+                continue          # internal prep order
             self.records[oid]["ready"] = o.ready_at
             if o.is_delivery and o.external_id:
                 self.platforms.mark_ready(o.channel.value, o.external_id)
@@ -184,7 +219,7 @@ class Hub:
         """One dispatcher cycle: timers -> predictions -> dispatch -> platform updates."""
         now = self.now()
         st = self.state
-        self._on_ready(st.finalize_due(now))
+        self._on_ready(st.tick(now))          # equipment timers, stock expiry, prep triggers
         st.refresh_predictions(now)
         for a in st.dispatch(now):
             for tid in a.task_ids:
@@ -244,13 +279,23 @@ class Hub:
         o = st.orders[t.order_id]
         group = st.group_of(t)
         orders = sorted({st.orders[st.tasks[g].order_id].short_code for g in group})
+        cup = None
+        if t.unit and t.unit - 1 < len(o.units):
+            u = o.units[t.unit - 1]
+            cup = {"code": u["code"], "summary": u["summary"], "chips": u["chips"], "name": u["name"],
+                   "unit": t.unit, "of": len(o.units)}
+        if t.type == "pack_order":
+            items = ([u["summary"] for u in o.units] if any(self.menu[i.menu_id].recipe for i in o.items)
+                     else [f"{i.qty}x {self.menu[i.menu_id].name}" for i in o.items])
+        else:
+            items = []
         return {
             "id": t.id, "label": t.label, "type": t.type, "station": t.station, "state": t.state.value,
             "hands_sec": round(st.batch_duration(group)[0], 1), "machine_sec": t.machine_sec,
             "equipment": t.equipment, "order": o.short_code, "orders": orders, "batch_size": len(group),
             "channel": o.channel.value, "reason": self.reasons.get(t.id, ""), "micro": t.micro,
             "pausable": t.pausable, "started_at": t.started_at, "machine_until": t.machine_until,
-            "items": [f"{i.qty}x {DEFAULT_MENU[i.menu_id].name}" for i in o.items] if t.type == "pack_order" else [],
+            "items": items, "cup": cup, "consumes": t.consumes,
         }
 
     def worker_view(self, wid: str) -> dict:
@@ -274,7 +319,7 @@ class Hub:
         now = self.now()
         rows = []
         for o in sorted(self.state.orders.values(), key=lambda o: o.placed_at):
-            if o.status in (OrderStatus.CANCELLED,):
+            if o.status in (OrderStatus.CANCELLED,) or o.channel.is_internal:
                 continue
             if o.status == OrderStatus.PICKED_UP and now - (o.picked_up_at or now) > 60:
                 continue
@@ -295,8 +340,15 @@ class Hub:
             "reassignments": self.state.reassignments,
             "rejected": self.rejected,
             "platform_failures": self.platforms.failures,
-            "open_orders": len(self.state.open_orders()),
+            "open_orders": len([o for o in self.state.open_orders() if not o.channel.is_internal]),
         })
+        if self.state.holding:
+            hs = self.state.holding_stats(self.now())
+            m["pearls_empty_min"] = hs.get("pearls", {}).get("empty_sec", 0) / 60.0
+            m["stock_empty_min"] = sum(b["empty_sec"] for b in hs.values()) / 60.0
+            m["portions_wasted"] = sum(b["wasted"] for b in hs.values())
+            m["prep_batches"] = sum(b["made"] for b in hs.values())
+        m["glass"] = dict(self.glass.stats)
         return clean(m)
 
     def manager_view(self) -> dict:
@@ -321,6 +373,11 @@ class Hub:
                            "machine_until": t.machine_until} for t in st.order_tasks(o)],
             } for o in st.open_orders()],
             "inventory": {"stock": self.inventory.stock, "unavailable": self.unavailable},
+            "holding": list(st.holding_stats(now).values()),
+            "feed": list(self.feed)[-8:],
+            "shop": self.shop, "clock_base_hour": self.start_hour,
+            "glass_devices": {wid: s.device for wid, s in self.glass.sessions.items()
+                              if self.glass.sockets.get(wid)},
             "metrics": self.metrics(),
         }
 
@@ -335,6 +392,19 @@ class Hub:
             if self._last_push.get(wid) == h:
                 continue
             self._last_push[wid] = h
+            for ws in list(socks):
+                with contextlib.suppress(Exception):
+                    await ws.send_json(v)
+        await self.glass.broadcast()
+        for wid, socks in list(self.glass.sockets.items()):
+            if not socks or wid not in self.state.workers:
+                continue
+            v = self.glass.hud(wid)
+            key = json.dumps({k: x for k, x in v.items() if k not in ("now", "scale")}, default=str)
+            h = hashlib.md5(key.encode()).hexdigest()
+            if self._last_push.get(("glass", wid)) == h:
+                continue
+            self._last_push[("glass", wid)] = h
             for ws in list(socks):
                 with contextlib.suppress(Exception):
                     await ws.send_json(v)
@@ -366,6 +436,11 @@ hub: Optional[Hub] = None
 async def lifespan(app: FastAPI):
     global hub
     hub = Hub()
+
+    async def glass_act(task_id: str, op: str, worker_id: str, key: Optional[str]) -> dict:
+        return await _act(task_id, op, ActionIn(worker_id=worker_id, key=key))
+
+    hub.glass.act = glass_act
     tasks = [asyncio.create_task(hub.loop())]
     if isinstance(hub.clock, RemoteClock):
         tasks.append(asyncio.create_task(hub.clock.run_sync()))
@@ -402,6 +477,7 @@ def check_webhook(request: Request) -> None:
 class ItemIn(BaseModel):
     menu_id: str
     qty: int = Field(1, ge=1, le=100)
+    mods: dict = {}             # bubble tea: {"size": "L", "sugar": 50, "ice": "less", "toppings": ["pearls"]}
 
 
 class PosOrderIn(BaseModel):
@@ -433,13 +509,16 @@ async def health():
 @app.get("/api/menu")
 async def menu():
     h = H()
-    return [{"id": m.id, "name": m.name, "price": m.price, "available": m.id not in h.unavailable}
-            for m in DEFAULT_MENU.values()]
+    return [{"id": m.id, "name": m.name, "price": m.price, "available": m.id not in h.unavailable,
+             "category": m.category, "default_mods": m.default_mods} for m in h.menu.values()]
 
 
 @app.get("/api/meta")
 async def meta():
-    return {"policies": sorted(PRESETS), "scenarios": {k: v.description for k, v in SCENARIOS.items()}}
+    h = H()
+    return {"policies": sorted(PRESETS), "scenarios": {k: v.description for k, v in SCENARIOS.items()},
+            "shops": {k: v.shop for k, v in SCENARIOS.items()}, "scenario": h.scenario_name, "shop": h.shop,
+            "clock_base_hour": h.start_hour, "stations": h.stations}
 
 
 @app.post("/api/pos/orders")
@@ -449,7 +528,8 @@ async def pos_order(body: PosOrderIn):
     if ch.is_delivery:
         raise HTTPException(422, "delivery orders arrive via platform integrations")
     async with h.lock:
-        o = h.create_order(ch, [(i.menu_id, i.qty) for i in body.items], body.external_id, promise_sec=body.promise_sec)
+        o = h.create_order(ch, [(i.menu_id, i.qty, i.mods) for i in body.items], body.external_id,
+                           promise_sec=body.promise_sec)
         h.step()
     return {"order_id": o.id, "code": o.short_code, "due_at": o.due_at, "eta": h.now() + o.pred_p50}
 
@@ -459,7 +539,8 @@ async def pos_order(body: PosOrderIn):
 async def grab_submit(payload: dict, request: Request):
     check_webhook(request)
     h = H()
-    items = [(i["id"], int(i.get("quantity", 1))) for i in payload.get("items", [])]
+    items = [(i["id"], int(i.get("quantity", 1)), modifiers_to_mods(i.get("modifiers", [])))
+             for i in payload.get("items", [])]
     async with h.lock:
         try:
             o = h.create_order(Channel.GRABFOOD, items, payload["orderID"],
@@ -499,7 +580,8 @@ async def grab_state(payload: dict, request: Request):
 async def fp_order(payload: dict, request: Request):
     check_webhook(request)
     h = H()
-    items = [(p["remote_code"], int(p.get("quantity", 1))) for p in payload.get("products", [])]
+    items = [(p["remote_code"], int(p.get("quantity", 1)), modifiers_to_mods(p.get("toppings", [])))
+             for p in payload.get("products", [])]
     async with h.lock:
         try:
             o = h.create_order(Channel.FOODPANDA, items, payload["code"],
@@ -672,6 +754,55 @@ async def records():
     return list(H().records.values())
 
 
+@app.get("/api/holding")
+async def holding():
+    h = H()
+    return {"bins": list(h.state.holding_stats(h.now()).values()),
+            "prep": [{"id": o.id, "item": o.prep_bin, "status": o.status.value, "note": o.note,
+                      "ready_in": round(o.pred_p50)} for o in h.state.open_orders() if o.channel.is_internal]}
+
+
+@app.post("/api/holding/{item}")
+async def set_holding(item: str, body: dict):
+    """Manual bin correction: {"set": qty} | {"add": qty} | {"empty": true} (e.g. a ruined pot)."""
+    h = H()
+    async with h.lock:
+        b = h.state.holding.get(item)
+        if b is None:
+            raise HTTPException(404, "unknown holding bin")
+        now = h.now()
+        if body.get("empty") or "set" in body:
+            b.wasted += b.qty
+            b.batches.clear()
+        if "set" in body and float(body["set"]) > 0:
+            b.add_batch(now, float(body["set"]))
+        if "add" in body:
+            b.add_batch(now, float(body["add"]))
+        b._mark_empty(now)
+        h._sink("holding_set", now, {"item": item, **body})
+        h.step()
+    return {"ok": True, "bin": b.snapshot(h.now())}
+
+
+# ---- glasses (Glass Protocol v1, see docs/ar-glasses.md)
+@app.get("/api/glass/labels")
+async def glass_labels():
+    return H().glass.labels()
+
+
+@app.get("/api/glass/world")
+async def glass_world():
+    return H().glass.world()
+
+
+@app.get("/api/glass/{wid}/hud")
+async def glass_hud(wid: str):
+    h = H()
+    if wid not in h.state.workers:
+        raise HTTPException(404)
+    return h.glass.hud(wid)
+
+
 @app.post("/admin/reset")
 async def admin_reset(body: ResetIn):
     h = H()
@@ -679,9 +810,12 @@ async def admin_reset(body: ResetIn):
         raise HTTPException(422, "unknown policy or scenario")
     async with h.lock:
         h.reset(body.scenario, body.policy, body.overrides, body.humans, body.bots)
-    for ws in [w for s in h.worker_sockets.values() for w in s] + list(h.board_sockets):
+    socks = [w for s in h.worker_sockets.values() for w in s] + [w for s in h.glass.sockets.values() for w in s]
+    for ws in socks + list(h.board_sockets):
         with contextlib.suppress(Exception):
             await ws.send_json({"type": "reset"})
+    h._last_push.clear()
+    await h.push()
     return {"ok": True, "run_id": h.run_id}
 
 
@@ -690,7 +824,7 @@ async def admin_network(body: dict):
     h = H()
     h.network_down_until = h.now() + float(body.get("duration", 180))
     h._sink("network_drop", h.now(), {"until": h.network_down_until})
-    for socks in h.worker_sockets.values():
+    for socks in list(h.worker_sockets.values()) + list(h.glass.sockets.values()):
         for ws in list(socks):
             with contextlib.suppress(Exception):
                 await ws.close(code=1012)
@@ -731,6 +865,11 @@ async def ws_worker(ws: WebSocket, wid: str):
         pass
     finally:
         h.worker_sockets.get(wid, set()).discard(ws)
+
+
+@app.websocket("/ws/glass/{wid}")
+async def ws_glass(ws: WebSocket, wid: str):
+    await H().glass.serve(ws, wid)
 
 
 @app.websocket("/ws/board")

@@ -8,13 +8,14 @@ service period.
 from __future__ import annotations
 
 import math
+import zlib
 from dataclasses import dataclass, field
 from typing import Optional
 
 import numpy as np
 import simpy
 
-from kitchen_core.inventory import default_inventory
+from kitchen_core.menu import TaskGraphBuilder
 from kitchen_core.metrics import order_metrics
 from kitchen_core.models import Assignment, Channel, OrderStatus, TaskState
 from kitchen_core.policy import PolicyConfig, get_policy
@@ -67,8 +68,9 @@ class KitchenSim:
         pred._rng = self.pred_rng
         self.events: list[tuple[str, float, dict]] = []
         self.state = KitchenState(scenario.roster(), scenario.equipment(), self.policy, predictor=pred,
+                                  builder=TaskGraphBuilder(scenario.menu_items()), holding=scenario.holding(0.0),
                                   sink=(lambda k, t, p: self.events.append((k, t, p))) if self.cfg.record_events else None)
-        self.inventory = default_inventory()
+        self.inventory = scenario.inventory()
         # true worker speed factors: same across policies for a given seed (CRN)
         self.true_factor: dict[str, dict[str, float]] = {}
         for w in self.state.workers.values():
@@ -115,7 +117,9 @@ class KitchenSim:
 
     def _on_ready(self, order_ids: list[str]) -> None:
         for oid in order_ids:
-            rec = self.records[oid]
+            rec = self.records.get(oid)
+            if rec is None:
+                continue      # internal prep order (pearls, tea...)
             rec.ready = self.env.now
             self.ready_evt[oid].succeed()
             if not rec.delivery:
@@ -131,12 +135,12 @@ class KitchenSim:
             rec = OrderRecord(oid, spec.seq, spec.channel.value, spec.channel.is_delivery, spec.n_units,
                               placed=self.env.now, due=0.0, note=spec.note)
             self.records[oid] = rec
-            if not all(self.inventory.can_make(m, q) for m, q in spec.items):
+            if not all(self.inventory.can_make(it[0], it[1]) for it in spec.items):
                 rec.rejected = True     # item was 86'd on all channels
                 continue
-            for m, q in spec.items:
-                self.inventory.consume(m, q)
-            order = order_from_spec(spec, oid, self.env.now, self.policy.handoff_buffer)
+            for it in spec.items:
+                self.inventory.consume(it[0], it[1])
+            order = order_from_spec(spec, oid, self.env.now, self.policy.handoff_buffer, self.sc.promise)
             rec.due = order.due_at
             rec.rider_eta = order.rider_eta
             tasks = self.state.submit(order, self.env.now)
@@ -162,12 +166,21 @@ class KitchenSim:
     def ticker(self):
         while True:
             yield self.env.timeout(self.cfg.dispatch_tick)
+            self._on_ready(self.state.tick(self.env.now))   # timers, stock expiry, prep triggers
             self._do_dispatch()
+
+    def factor(self, worker_id: str, family: str) -> float:
+        f = self.true_factor[worker_id]
+        if family not in f:
+            # deterministic per (seed, worker, family), independent of the order families appear in
+            rng = np.random.default_rng([self.seed, zlib.crc32(f"{worker_id}:{family}".encode())])
+            f[family] = float(math.exp(rng.normal(0, self.cfg.worker_sigma)))
+        return f[family]
 
     def hands_time(self, a_task_ids: list[str], worker_id: str) -> float:
         lead = self.state.tasks[a_task_ids[0]]
         hands, _ = self.state.batch_duration(a_task_ids)  # standard, batch-scaled
-        return hands * self.true_factor[worker_id].get(lead.family, 1.0) * lead.noise
+        return hands * self.factor(worker_id, lead.family) * lead.noise
 
     def _sleep(self, dt: float, pending: list):
         """Sleep the full dt; any micro-task interrupts that arrive are queued."""
@@ -238,6 +251,12 @@ class KitchenSim:
                 self.state.adjust_equipment_capacity(ev.params["type"], ev.params["delta"], now)
             elif ev.kind == "stockout":
                 self.inventory.stock[ev.params["ingredient"]] = 0
+            elif ev.kind == "bin_empty":
+                b = self.state.holding.get(ev.params["item"])
+                if b is not None:
+                    b.wasted += b.qty
+                    b.batches.clear()
+                    b._mark_empty(now)
             # network_drop: SIL-only
             self.kick()
 
@@ -294,6 +313,15 @@ class SimResult:
             "little_L": sim.open_area / dur,
             "little_lambdaW": lam * W,
         })
+        if sim.state.holding:
+            end = min(sim.env.now, sim.sc.duration + sim.cfg.drain)
+            hs = sim.state.holding_stats(end)
+            m["stock_empty_min"] = sum(b["empty_sec"] for b in hs.values()) / 60.0
+            m["pearls_empty_min"] = hs.get("pearls", {}).get("empty_sec", 0) / 60.0
+            m["pearls_wasted"] = hs.get("pearls", {}).get("wasted", 0.0)
+            m["portions_wasted"] = sum(b["wasted"] for b in hs.values())
+            m["prep_batches"] = sum(b["made"] for b in hs.values())
+            m["cups"] = sum(r.n_units for r in self.records if not r.rejected)
         return m
 
 

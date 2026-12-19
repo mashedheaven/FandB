@@ -17,10 +17,15 @@ class Channel(str, Enum):
     QR = "qr"
     GRABFOOD = "grabfood"
     FOODPANDA = "foodpanda"
+    PREP = "prep"            # internal: cook pearls, brew tea, refill toppings
 
     @property
     def is_delivery(self) -> bool:
         return self in (Channel.GRABFOOD, Channel.FOODPANDA)
+
+    @property
+    def is_internal(self) -> bool:
+        return self is Channel.PREP
 
 
 class TaskState(str, Enum):
@@ -44,6 +49,7 @@ class OrderStatus(str, Enum):
 class OrderItem:
     menu_id: str
     qty: int = 1
+    mods: dict = field(default_factory=dict)   # e.g. {"size": "L", "sugar": 50, "ice": "less", "toppings": ["pearls"]}
 
 
 @dataclass
@@ -67,6 +73,9 @@ class Order:
     ready_at: Optional[float] = None
     picked_up_at: Optional[float] = None
     short_code: str = ""
+    units: list[dict] = field(default_factory=list)   # one entry per cup/item unit (label data)
+    prep_bin: Optional[str] = None     # internal prep orders: which holding bin this refills
+    note: str = ""                     # free text / reason shown to staff
 
     @property
     def is_delivery(self) -> bool:
@@ -86,6 +95,9 @@ class Task:
     zone: str = "rte"            # hygiene zone: "raw" or "rte"
     batch_cap: int = 1           # >1 means can be batched across orders
     pausable: bool = False       # long hands task with declared safe pause points
+    unit: int = 0                # 1-based cup/item index within the order (0 = order-level task)
+    consumes: dict = field(default_factory=dict)  # holding-bin portions used, e.g. {"pearls": 1.0}
+    reserved: bool = False       # holding-bin portions reserved at assignment
     preds: list[str] = field(default_factory=list)
     label: str = ""
     state: TaskState = TaskState.BLOCKED

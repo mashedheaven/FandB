@@ -1,7 +1,8 @@
 # Contained software-in-the-loop virtual restaurant.
 #   docker compose up -d --build
 #   docker compose run --rm runner --scenario normal_lunch --policy hub --scale 10
-# Employee app / board / manager: http://localhost:8000
+#   docker compose run --rm runner --scenario boba_rush --policy hub --scale 10 --humans w2
+# Employee app / board / manager / glasses (#/glass/w2): http://localhost:8000
 x-py: &py
   build: .
   image: kitchen-hub:dev
@@ -65,7 +66,8 @@ services:
   staff-sim:
     <<: *py
     command: uvicorn sil.staff_sim:app --host 0.0.0.0 --port 8005
-    environment: { <<: *env, ACK_DELAY: "3", TASK_SIGMA: "0.25", ERROR_RATE: "0.02", MISSED_TAP: "0.03" }
+    environment: { <<: *env, ACK_DELAY: "3", TASK_SIGMA: "0.25", ERROR_RATE: "0.02", MISSED_TAP: "0.03",
+                   GLASS_BOTS: "w1", WRONG_CUP_RATE: "0.03", SEE_RATE: "0.92" }
     ports: ["8005:8005"]
 
   runner:

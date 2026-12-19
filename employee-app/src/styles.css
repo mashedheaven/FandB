@@ -89,3 +89,14 @@ tr.dim { opacity: .5; }
 .row { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 6px 16px; }
 .formgrid { display: grid; gap: 10px; padding: 0 16px; }
 .formgrid label { display: flex; flex-direction: column; gap: 4px; font-size: 14px; }
+
+/* prep bins (manager) */
+.bins { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 10px; padding: 0 16px; }
+.bin { background: var(--panel); border-radius: var(--radius); padding: 12px; display: flex; flex-direction: column; gap: 6px; }
+.bin .row0 { display: flex; justify-content: space-between; }
+.bin .meter { height: 8px; border-radius: 99px; background: var(--panel2); overflow: hidden; }
+.bin .meter i { display: block; height: 100%; background: var(--ok); }
+.bin.low .meter i { background: var(--accent); } .bin.out .meter i { background: var(--bad); }
+.bin.out b { color: var(--bad); }
+.bin .small { font-size: 12px; }
+.tile.glass { border: 1px solid color-mix(in srgb, var(--info) 35%, transparent); }

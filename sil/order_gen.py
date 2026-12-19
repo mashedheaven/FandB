@@ -57,7 +57,9 @@ async def run(scenario: str, seed: int, duration: float | None = None):
                 else:
                     r = await _post(c, f"{HUB_URL}/api/pos/orders", {
                         "channel": s.channel.value, "external_id": f"POS-{s.seq}",
-                        "items": [{"menu_id": m, "qty": q} for m, q in s.items], "promise_sec": s.promise_offset})
+                        "items": [{"menu_id": it[0], "qty": it[1], "mods": (it[2] if len(it) > 2 else {}) or {}}
+                                  for it in s.items],
+                        "promise_sec": s.promise_offset})
                     if r is not None and r.status_code == 409:
                         RUN["rejected"] += 1
                 RUN["sent"] += 1
@@ -74,6 +76,8 @@ async def run(scenario: str, seed: int, duration: float | None = None):
                     await _post(c, f"{HUB_URL}/api/workers/{p['worker']}/active", {"active": e.kind == "worker_on"})
                 elif e.kind == "network_drop":
                     await _post(c, f"{HUB_URL}/admin/network", {"duration": p.get("duration", 180)})
+                elif e.kind == "bin_empty":
+                    await _post(c, f"{HUB_URL}/api/holding/{p['item']}", {"empty": True})
                 RUN["events_applied"] += 1
     RUN["status"] = "done"
     RUN["finished_at"] = clock.now()

@@ -39,7 +39,7 @@ class Inventory:
         for mid, item in self.menu.items():
             if not self.can_make(mid):
                 out.append(mid)
-            elif any(t.equipment in down for t in item.tasks if t.equipment):
+            elif any(t.equipment in down for t in item.task_list(item.default_mods) if t.equipment):
                 out.append(mid)
         return sorted(out)
 
@@ -52,3 +52,12 @@ def default_inventory() -> Inventory:
              "nuggets_6": 150, "cup": 600, "soft_serve": 120}
     par = {k: v * 0.15 for k, v in stock.items()}
     return Inventory(stock=dict(stock), par=par)
+
+
+def boba_inventory() -> Inventory:
+    """Raw stock for the bubble tea shop (prepared items live in holding bins)."""
+    from .boba import BOBA_MENU
+
+    stock = {"cup": 1200, "milk": 700, "taro_paste": 160, "passion_fruit": 220, "matcha": 140, "mango": 160}
+    par = {k: v * 0.15 for k, v in stock.items()}
+    return Inventory(stock=dict(stock), par=par, menu=BOBA_MENU)

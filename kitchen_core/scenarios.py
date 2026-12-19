@@ -15,7 +15,10 @@ from typing import Callable, Optional
 
 import numpy as np
 
-from .menu import COMBOS, DEFAULT_MENU
+from . import boba
+from .holding import HoldingBin
+from .inventory import Inventory, boba_inventory, default_inventory
+from .menu import COMBOS, DEFAULT_MENU, MenuItem
 from .models import Channel, Equipment, Worker
 
 SERVICE_START_HOUR = 11.0
@@ -65,7 +68,7 @@ class OrderSpec:
     seq: int
     t: float                     # placement time
     channel: Channel
-    items: list[tuple[str, int]]
+    items: list[tuple]           # (menu_id, qty) or (menu_id, qty, mods)
     rider_eta_offset: Optional[float] = None    # delivery: platform ETA at placement
     rider_actual_offset: Optional[float] = None # delivery: true arrival
     promise_offset: Optional[float] = None      # in-store: promised pickup
@@ -73,11 +76,11 @@ class OrderSpec:
 
     @property
     def n_units(self) -> int:
-        return sum(q for _, q in self.items)
+        return sum(it[1] for it in self.items)
 
     def to_wire(self) -> dict:
         return {
-            "seq": self.seq, "t": self.t, "channel": self.channel.value, "items": self.items,
+            "seq": self.seq, "t": self.t, "channel": self.channel.value, "items": [list(it) for it in self.items],
             "rider_eta_offset": self.rider_eta_offset, "rider_actual_offset": self.rider_actual_offset,
             "promise_offset": self.promise_offset, "note": self.note,
         }
@@ -113,12 +116,67 @@ class Scenario:
     events: list[ScenarioEvent] = field(default_factory=list)
     extra_orders: list[dict] = field(default_factory=list)  # {"t", "channel", "items", "count"}
     rider_eta_mean: float = 600.0
+    start_hour: float = SERVICE_START_HOUR      # wall-clock hour at virtual t = 0
+    sampler: Optional[Callable] = None          # rng -> list of (menu_id, qty[, mods]) for one order
+    promise: Callable[[int], float] = None      # n_units -> promised seconds (in-store)
+    shop: str = "burger"
+
+    def __post_init__(self):
+        if self.promise is None:
+            self.promise = promise_offset
 
     def roster(self) -> list[Worker]:
         return default_roster(self.n_workers)
 
     def equipment(self) -> list[Equipment]:
         return default_equipment()
+
+    def menu_items(self) -> dict[str, MenuItem]:
+        return DEFAULT_MENU
+
+    def holding(self, t0: float = 0.0) -> dict[str, HoldingBin]:
+        return {}
+
+    def inventory(self) -> Inventory:
+        return default_inventory()
+
+    def stations(self) -> list[str]:
+        """Physical stations, left to right along the line (for markers and the glass scene)."""
+        return ["grill", "fry", "assembly", "drinks", "pack"]
+
+
+@dataclass
+class BobaScenario(Scenario):
+    """Bubble tea shop: customised cups, holding bins (pearls, tea), 3-person team."""
+
+    n_workers: int = 3
+    start_hour: float = 13.0
+    shop: str = "boba"
+    delivery_share: Callable[[float], float] = lambda t: 0.40
+
+    def __post_init__(self):
+        if self.sampler is None:
+            self.sampler = boba.sample_order
+        if self.promise is None:
+            self.promise = boba.boba_promise
+
+    def roster(self) -> list[Worker]:
+        return boba.boba_roster(self.n_workers)
+
+    def equipment(self) -> list[Equipment]:
+        return boba.boba_equipment()
+
+    def menu_items(self) -> dict[str, MenuItem]:
+        return boba.BOBA_MENU
+
+    def holding(self, t0: float = 0.0) -> dict[str, HoldingBin]:
+        return boba.boba_holding(t0)
+
+    def inventory(self) -> Inventory:
+        return boba_inventory()
+
+    def stations(self) -> list[str]:
+        return ["prep", "tea_bar", "toppings", "sealer", "pack", "pos"]
 
 
 def generate_orders(sc: Scenario, seed: int) -> list[OrderSpec]:
@@ -142,26 +200,26 @@ def generate_orders(sc: Scenario, seed: int) -> list[OrderSpec]:
         actual = max(60.0, eta + rider_rng.normal(0.0, 90.0))
         if u >= sc.rate(t) / 3600.0 / lam_max:
             continue
-        items = _merge(BASKETS[b][1])
+        items = sc.sampler(mix_rng) if sc.sampler else _merge(BASKETS[b][1])
         if ch_u < sc.delivery_share(t):
             ch = Channel.GRABFOOD if sub_u < 0.72 else Channel.FOODPANDA
             specs.append(OrderSpec(0, t, ch, items, rider_eta_offset=float(eta), rider_actual_offset=float(actual)))
         else:
             ch = Channel.COUNTER if sub_u < 0.4 else (Channel.KIOSK if sub_u < 0.8 else Channel.QR)
-            n = sum(q for _, q in items)
-            specs.append(OrderSpec(0, t, ch, items, promise_offset=promise_offset(n)))
+            n = sum(it[1] for it in items)
+            specs.append(OrderSpec(0, t, ch, items, promise_offset=sc.promise(n)))
     for extra in sc.extra_orders:
         for k in range(extra.get("count", 1)):
             tt = extra["t"] + k * extra.get("spacing", 0.0)
             ch = Channel(extra["channel"])
             items = [tuple(x) for x in extra["items"]]
-            n = sum(q for _, q in items)
+            n = sum(it[1] for it in items)
             if ch.is_delivery:
                 eta = float(rider_rng.gamma(4.0, sc.rider_eta_mean / 4.0))
                 specs.append(OrderSpec(0, tt, ch, items, rider_eta_offset=eta,
                                        rider_actual_offset=max(60.0, eta + float(rider_rng.normal(0, 90))), note=extra.get("note", "")))
             else:
-                specs.append(OrderSpec(0, tt, ch, items, promise_offset=extra.get("promise", promise_offset(n)), note=extra.get("note", "")))
+                specs.append(OrderSpec(0, tt, ch, items, promise_offset=extra.get("promise", sc.promise(n)), note=extra.get("note", "")))
     specs.sort(key=lambda s: s.t)
     for i, s in enumerate(specs):
         s.seq = i + 1
@@ -196,6 +254,19 @@ SCENARIOS: dict[str, Scenario] = {
                  extra_orders=[{"t": 6000, "channel": "grabfood", "items": [["burger", 1], ["fries", 1], ["drink", 1]],
                                 "count": 30, "spacing": 6.0, "note": "glitch"}]),
         Scenario("quiet", "Off-peak sanity check", rate=lambda t: 25.0, duration=3600.0),
+        # ---- bubble tea shop
+        BobaScenario("boba_afternoon", "Bubble tea 13:00-17:00, after-school peak ~70 orders/h at 15:30, 40% delivery, 3 staff",
+                     duration=14400.0, rate=lambda t: lunch_rate(t, base=20, peak=70, peak_at=9000, width=2700)),
+        BobaScenario("boba_rush", "Bubble tea after-school rush 15:00-16:30, peak ~80 orders/h (live demo)",
+                     duration=5400.0, start_hour=15.0, rate=lambda t: lunch_rate(t, base=35, peak=80, peak_at=2700, width=1200)),
+        BobaScenario("boba_sealer_jam", "Bubble tea afternoon; cup sealer jams 15:00-15:12",
+                     duration=14400.0, rate=lambda t: lunch_rate(t, base=20, peak=70, peak_at=9000, width=2700),
+                     events=[ScenarioEvent(7200, "equipment_down", {"type": "sealer"}),
+                             ScenarioEvent(7920, "equipment_up", {"type": "sealer"})]),
+        BobaScenario("boba_pearls_burnt", "Bubble tea afternoon; a pot of pearls is ruined at 14:45 (bin emptied)",
+                     duration=14400.0, rate=lambda t: lunch_rate(t, base=20, peak=70, peak_at=9000, width=2700),
+                     events=[ScenarioEvent(6300, "bin_empty", {"item": "pearls"})]),
+        BobaScenario("boba_quiet", "Bubble tea off-peak sanity check", duration=3600.0, rate=lambda t: 25.0),
     ]
 }
 
@@ -206,14 +277,15 @@ def get_scenario(name: str) -> Scenario:
     return SCENARIOS[name]
 
 
-def order_from_spec(spec: OrderSpec, order_id: str, now: float, handoff_buffer: float = 60.0):
+def order_from_spec(spec: OrderSpec, order_id: str, now: float, handoff_buffer: float = 60.0,
+                    promise: Callable[[int], float] | None = None):
     """Build a hub/sim Order from a spec placed at ``now``."""
     from .models import Order, OrderItem
 
-    items = [OrderItem(m, q) for m, q in spec.items]
+    items = [OrderItem(it[0], it[1], dict(it[2]) if len(it) > 2 and it[2] else {}) for it in spec.items]
     if spec.channel.is_delivery:
         eta = now + (spec.rider_eta_offset or 600.0)
         return Order(order_id, spec.channel, items, placed_at=now, due_at=eta - handoff_buffer,
                      rider_eta=eta, short_code=f"{spec.seq:03d}")
     return Order(order_id, spec.channel, items, placed_at=now,
-                 due_at=now + (spec.promise_offset or promise_offset(spec.n_units)), short_code=f"{spec.seq:03d}")
+                 due_at=now + (spec.promise_offset or (promise or promise_offset)(spec.n_units)), short_code=f"{spec.seq:03d}")

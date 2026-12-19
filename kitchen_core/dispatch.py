@@ -38,6 +38,8 @@ def _eligible(state, now: float) -> list[Task]:
             continue
         if t.equipment and t.equipment in state.equipment and state.equipment[t.equipment].down:
             continue
+        if t.consumes and not state.stock_ok(t):
+            continue          # waiting for pearls / tea to be prepared
         out.append(t)
     return out
 
@@ -93,6 +95,7 @@ def _units(state, scored: list[tuple[float, Task]], now: float, cfg: PolicyConfi
            held: list[Task] | None = None) -> list[Unit]:
     used: set[str] = set()
     free_eq = {k: e.free for k, e in state.equipment.items()}
+    taken: dict[str, float] = {}          # holding-bin portions claimed in this round
     units: list[Unit] = []
     for s, t in scored:
         if t.id in used:
@@ -100,6 +103,11 @@ def _units(state, scored: list[tuple[float, Task]], now: float, cfg: PolicyConfi
         if t.equipment and t.equipment in free_eq:
             if free_eq[t.equipment] <= 0:
                 continue
+        if t.consumes:
+            if not state.stock_ok(t, taken):
+                continue
+            for item, q in t.consumes.items():
+                taken[item] = taken.get(item, 0.0) + q
         group = [t.id]
         if cfg.batching and t.batch_cap > 1:
             # 1) everything of the same type already released shares the basket: it would

@@ -19,6 +19,18 @@ export default function Home() {
           </a>
         ))}
       </div>
+      <h2>Smart glasses</h2>
+      <p className="muted">Hands-free HUD for the same tasks. Runs here as a simulator (look around a virtual shop),
+        on a phone/headset browser with the real camera, and over the Glass Protocol for native ports.</p>
+      <div className="grid">
+        {workers.map((w) => (
+          <a key={w.id} className="tile glass" href={`#/glass/${w.id}`}>
+            <strong>👓 {w.name}</strong>
+            <span className="muted">glasses view{w.bot ? " · bot" : ""}</span>
+          </a>
+        ))}
+        <a className="tile" href="#/labels"><strong>QR labels</strong><span className="muted">station markers + cup stickers</span></a>
+      </div>
       <h2>Screens</h2>
       <div className="grid">
         <a className="tile" href="#/board"><strong>Order status board</strong><span className="muted">customer-facing</span></a>

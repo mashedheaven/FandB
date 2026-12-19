@@ -44,11 +44,11 @@ export const fmtSec = (s) => {
   return `${neg ? "-" : ""}${m}:${String(r).padStart(2, "0")}`;
 };
 
-export const virtualClockLabel = (t) => {
-  // virtual time 0 = 11:00 in SIL scenarios; wall-clock epoch values are shown as local time
+export const virtualClockLabel = (t, baseHour = 11) => {
+  // virtual time 0 = scenario start (11:00 lunch, 13:00 bubble tea); epoch values = local time
   if (t > 1e9) return new Date(t * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-  const mins = Math.floor(t / 60) + 11 * 60;
+  const mins = Math.floor(t / 60) + Math.round(baseHour * 60);
   return `${String(Math.floor(mins / 60) % 24).padStart(2, "0")}:${String(mins % 60).padStart(2, "0")}`;
 };
 
-export const CHANNEL_LABEL = { counter: "Counter", kiosk: "Kiosk", qr: "QR", grabfood: "GrabFood", foodpanda: "foodpanda" };
+export const CHANNEL_LABEL = { counter: "Counter", kiosk: "Kiosk", qr: "QR", grabfood: "GrabFood", foodpanda: "foodpanda", prep: "Prep" };

@@ -36,7 +36,7 @@ export default function Manager() {
     <main className="manager">
       <header className="bar">
         <a href="#/" className="back">‹</a>
-        <div><strong>Manager</strong> <span className="muted">· {s.scenario} / {s.policy} · {virtualClockLabel(s.now)}{s.scale > 1 ? ` · ${s.scale}×` : ""}</span></div>
+        <div><strong>Manager</strong> <span className="muted">· {s.scenario} / {s.policy} · {virtualClockLabel(s.now, s.clock_base_hour)}{s.scale > 1 ? ` · ${s.scale}×` : ""}</span></div>
         {s.network_down && <span className="pill bad">Outage</span>}
       </header>
 
@@ -46,7 +46,38 @@ export default function Manager() {
         ))}
         <div className="card"><span className="muted">Orders done / open</span><strong>{m.completed} / {m.open_orders}</strong></div>
         <div className="card"><span className="muted">Micro-tasks per worker-h</span><strong>{(m.micro_per_worker_h || 0).toFixed(2)}</strong></div>
+        {m.pearls_empty_min != null && <div className="card"><span className="muted">Pearls empty (min)</span><strong>{m.pearls_empty_min.toFixed(1)}</strong></div>}
+        {m.glass && Object.keys(m.glass).length > 0 && (
+          <div className="card"><span className="muted">Glasses: verified / wrong cups caught</span>
+            <strong>{m.glass.verified_done || 0} / {m.glass.wrong_cup_caught || 0}</strong></div>
+        )}
       </section>
+
+      {s.holding?.length > 0 && (
+        <>
+          <h2>Prep bins</h2>
+          <div className="bins">
+            {s.holding.map((b) => (
+              <div key={b.item} className={`bin ${b.qty < 1 ? "out" : b.fill < 0.2 ? "low" : ""}`}>
+                <div className="row0"><b>{b.label}</b><span>{Math.round(b.qty)} / {b.batch_size}</span></div>
+                <div className="meter"><i style={{ width: `${Math.min(100, b.fill * 100)}%` }} /></div>
+                <div className="muted small">
+                  {b.time_to_empty != null ? `out in ~${Math.round(b.time_to_empty / 60)} min` : "no demand yet"}
+                  {b.expires_in != null ? ` · oldest expires in ${Math.round(b.expires_in / 60)} min` : ""}
+                  {b.wasted ? ` · wasted ${Math.round(b.wasted)}` : ""}
+                </div>
+                <button className="small" onClick={() => act(() => api(`/api/holding/${b.item}`, { method: "POST", body: { empty: true } }))}>Empty (ruined)</button>
+              </div>
+            ))}
+          </div>
+        </>
+      )}
+
+      {s.glass_devices && Object.keys(s.glass_devices).length > 0 && (
+        <p className="muted" style={{ margin: "8px 16px" }}>
+          Glasses connected: {Object.entries(s.glass_devices).map(([w, d]) => `${w} (${d.profile || d.kind || "device"}${d.platform ? ", " + d.platform : ""})`).join(" · ")}
+        </p>
+      )}
 
       <h2>Staff</h2>
       <table>

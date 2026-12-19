@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import itertools
 from dataclasses import dataclass, field
-from typing import Optional
+from typing import Callable, Optional
 
 from .models import Order, Task, TaskState
 
@@ -27,15 +27,37 @@ class TaskTemplate:
     batch_cap: int = 1
     after: tuple[str, ...] = ()
     label: str = ""
+    consumes: dict = field(default_factory=dict)      # holding-bin portions, e.g. {"pearls": 1.0}
+    pausable: bool = False
 
 
 @dataclass(frozen=True)
 class MenuItem:
     id: str
     name: str
-    tasks: tuple[TaskTemplate, ...]
+    tasks: tuple[TaskTemplate, ...] = ()
     ingredients: dict = field(default_factory=dict)   # ingredient -> qty per unit
     price: float = 0.0
+    # Customisable items (e.g. bubble tea) build their task chain from the cup's modifiers.
+    recipe: Optional[Callable[[dict], tuple[TaskTemplate, ...]]] = None
+    default_mods: dict = field(default_factory=dict)
+    describe: Optional[Callable[["MenuItem", dict], str]] = None   # one-line cup summary
+    chips: Optional[Callable[[dict], list[dict]]] = None           # HUD chips: size / sugar / ice / toppings
+    category: str = ""
+
+    def mods_for(self, mods: dict | None) -> dict:
+        m = dict(self.default_mods)
+        m.update(mods or {})
+        return m
+
+    def task_list(self, mods: dict | None = None) -> tuple[TaskTemplate, ...]:
+        return self.recipe(self.mods_for(mods)) if self.recipe else self.tasks
+
+    def summary(self, mods: dict | None = None) -> str:
+        return self.describe(self, self.mods_for(mods)) if self.describe else self.name
+
+    def chip_list(self, mods: dict | None = None) -> list[dict]:
+        return self.chips(self.mods_for(mods)) if self.chips else []
 
 
 def _t(*a, **k) -> TaskTemplate:
@@ -113,30 +135,40 @@ class TaskGraphBuilder:
     def _new_id(self, order_id: str) -> str:
         return f"{order_id}-t{next(self._ids)}"
 
+    def _task(self, order_id: str, tmpl: TaskTemplate, unit: int, key_to_id: dict[str, str]) -> Task:
+        tid = self._new_id(order_id)
+        key_to_id[tmpl.key] = tid
+        return Task(
+            id=tid, order_id=order_id, type=tmpl.type, family=tmpl.family,
+            station=tmpl.station, hands_sec=tmpl.hands_sec, machine_sec=tmpl.machine_sec,
+            equipment=tmpl.equipment, zone=tmpl.zone, batch_cap=tmpl.batch_cap, pausable=tmpl.pausable,
+            unit=unit, consumes=dict(tmpl.consumes),
+            preds=[key_to_id[k] for k in tmpl.after], label=tmpl.label or tmpl.type,
+        )
+
     def build(self, order: Order) -> list[Task]:
         tasks: list[Task] = []
         finals: list[str] = []
         n_units = 0
+        order.units = []
         for item in order.items:
             if item.menu_id not in self.menu:
                 raise KeyError(f"unknown menu item {item.menu_id!r}")
             recipe = self.menu[item.menu_id]
+            mods = recipe.mods_for(item.mods)
+            templates = recipe.task_list(mods)
             for _ in range(item.qty):
                 n_units += 1
                 key_to_id: dict[str, str] = {}
-                for tmpl in recipe.tasks:
-                    tid = self._new_id(order.id)
-                    key_to_id[tmpl.key] = tid
-                    tasks.append(
-                        Task(
-                            id=tid, order_id=order.id, type=tmpl.type, family=tmpl.family,
-                            station=tmpl.station, hands_sec=tmpl.hands_sec, machine_sec=tmpl.machine_sec,
-                            equipment=tmpl.equipment, zone=tmpl.zone, batch_cap=tmpl.batch_cap,
-                            preds=[key_to_id[k] for k in tmpl.after], label=tmpl.label or tmpl.type,
-                        )
-                    )
+                for tmpl in templates:
+                    tasks.append(self._task(order.id, tmpl, n_units, key_to_id))
                 # last template of the recipe is its final step
-                finals.append(key_to_id[recipe.tasks[-1].key])
+                finals.append(key_to_id[templates[-1].key])
+                order.units.append({
+                    "unit": n_units, "code": f"{order.short_code or order.id}-{n_units}",
+                    "menu_id": recipe.id, "name": recipe.name, "mods": mods,
+                    "summary": recipe.summary(mods), "chips": recipe.chip_list(mods),
+                })
         if not self.pack:
             for t in tasks:
                 t.state = TaskState.READY if not t.preds else TaskState.BLOCKED
@@ -152,6 +184,15 @@ class TaskGraphBuilder:
                 label="Pack order",
             )
         )
+        for t in tasks:
+            t.state = TaskState.READY if not t.preds else TaskState.BLOCKED
+        order.task_ids = [t.id for t in tasks]
+        return tasks
+
+    def build_prep(self, order: Order, templates: tuple[TaskTemplate, ...]) -> list[Task]:
+        """Internal prep order (cook pearls, brew tea...): a plain chain, no pack step."""
+        key_to_id: dict[str, str] = {}
+        tasks = [self._task(order.id, tmpl, 0, key_to_id) for tmpl in templates]
         for t in tasks:
             t.state = TaskState.READY if not t.preds else TaskState.BLOCKED
         order.task_ids = [t.id for t in tasks]

@@ -44,7 +44,12 @@ KEY_METRICS = {
     "large_order_wait_mean": -1,
     "util_spread": -1,
     "micro_per_worker_h": 0,
+    # holding bins (bubble tea): minutes the pearl bin was empty, portions thrown away
+    "pearls_empty_min": -1,
+    "stock_empty_min": -1,
+    "portions_wasted": -1,
 }
+NAN = float("nan")
 
 
 def _job(args):
@@ -87,11 +92,13 @@ def summarise(rows, baseline: str):
         seeds = sorted(runs)
         entry = {"scenario": sc, "policy": pol, "overrides": ov, "n": len(seeds)}
         for k in KEY_METRICS:
-            vals = [runs[s][k] for s in seeds]
-            entry[k] = float(np.nanmean(vals)) if any(not math.isnan(v) for v in vals) else float("nan")
+            vals = [runs[s].get(k, NAN) for s in seeds]
+            if not any(not math.isnan(v) for v in vals):
+                continue          # metric not applicable to this scenario (e.g. no holding bins)
+            entry[k] = float(np.nanmean(vals))
             if base and (pol != baseline or ov != "{}"):
                 common = [s for s in seeds if s in base]
-                entry[k + "_diff"] = paired_ci([runs[s][k] for s in common], [base[s][k] for s in common])
+                entry[k + "_diff"] = paired_ci([runs[s].get(k, NAN) for s in common], [base[s].get(k, NAN) for s in common])
         out.append(entry)
     return out
 
@@ -104,10 +111,10 @@ def gate(summary, baseline: str, policy: str, overrides: str = "{}") -> dict:
             continue
         def improved(k):
             d = e.get(k + "_diff")
-            return d is not None and d[2] < 0       # CI entirely below zero
+            return d is not None and not math.isnan(d[2]) and d[2] < 0       # CI entirely below zero
         def not_worse(k):
             d = e.get(k + "_diff")
-            return d is not None and d[1] <= 0       # CI not entirely above zero
+            return d is not None and not math.isnan(d[1]) and d[1] <= 0      # CI not entirely above zero
         res[e["scenario"]] = {
             "delivery_lateness_improved": improved("delivery_late_mean"),
             "rider_wait_improved": improved("rider_wait_mean"),
@@ -126,9 +133,11 @@ def report_md(summary, baseline, reps, args_line, gate_results) -> str:
     lines = [f"# Policy lab report", "", f"`{args_line}`", "",
              f"{reps} replications per cell, common random numbers, 95% paired CIs vs **{baseline}**. Times in seconds.", ""]
     scenarios = sorted({e["scenario"] for e in summary})
-    show = ["delivery_late_mean", "rider_wait_mean", "food_idle_mean", "delivery_e2e_mean",
-            "instore_wait_mean", "instore_wait_p95", "instore_wait_max", "small_order_wait_mean", "large_order_wait_mean"]
+    base_show = ["delivery_late_mean", "rider_wait_mean", "food_idle_mean", "delivery_e2e_mean",
+                 "instore_wait_mean", "instore_wait_p95", "instore_wait_max", "small_order_wait_mean", "large_order_wait_mean"]
     for sc in scenarios:
+        rows = [e for e in summary if e["scenario"] == sc]
+        show = base_show + [k for k in ("pearls_empty_min", "portions_wasted") if any(k in e for e in rows)]
         lines += [f"## {sc}", "", f"_{SCENARIOS[sc].description}_", ""]
         lines.append("| policy | " + " | ".join(show) + " |")
         lines.append("|---|" + "---|" * len(show))
@@ -139,9 +148,9 @@ def report_md(summary, baseline, reps, args_line, gate_results) -> str:
                 d = e.get(k + "_diff")
                 if d and not math.isnan(d[0]):
                     sig = "**" if (d[1] > 0 or d[2] < 0) else ""
-                    cells.append(f"{fmt(e[k])} ({sig}{d[0]:+.1f} [{d[1]:+.1f}, {d[2]:+.1f}]{sig})")
+                    cells.append(f"{fmt(e.get(k))} ({sig}{d[0]:+.1f} [{d[1]:+.1f}, {d[2]:+.1f}]{sig})")
                 else:
-                    cells.append(fmt(e[k]))
+                    cells.append(fmt(e.get(k)))
             lines.append(f"| {label} | " + " | ".join(cells) + " |")
         lines.append("")
     if gate_results:
@@ -179,7 +188,15 @@ def main(argv=None):
     overrides_list = [{}]
     for sw in a.sweep:
         key, vals = sw.split("=")
-        cast = (lambda v: v.lower() == "true") if vals.split(",")[0].lower() in ("true", "false") else float
+
+        def cast(v: str):
+            if v.lower() in ("true", "false"):
+                return v.lower() == "true"
+            try:
+                return float(v)
+            except ValueError:
+                return v          # string-valued knobs, e.g. prep_mode=reactive
+
         overrides_list += [{key: cast(v)} for v in vals.split(",")]
     simcfg = SimConfig(prediction_noise=a.noise)
 

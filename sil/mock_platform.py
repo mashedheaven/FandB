@@ -27,6 +27,7 @@ from typing import Optional
 import httpx
 from fastapi import FastAPI, Header, HTTPException, Request
 
+from kitchen_core.boba import mods_to_modifiers
 from kitchen_core.clock import RemoteClock
 
 from .common import HUB_URL, make_clock, webhook_headers
@@ -64,7 +65,8 @@ class GrabVariant(Variant):
         return {
             "orderID": ext_id, "shortOrderNumber": ext_id[-5:], "merchantID": "SIL-MERCHANT",
             "partnerMerchantID": "sil-outlet-1", "paymentType": "CASHLESS", "orderTime": spec["t"],
-            "items": [{"id": m, "quantity": q, "price": 0, "modifiers": []} for m, q in spec["items"]],
+            "items": [{"id": it[0], "quantity": it[1], "price": 0,
+                       "modifiers": mods_to_modifiers(it[2]) if len(it) > 2 and it[2] else []} for it in spec["items"]],
             "sil": {"driverETAOffset": spec["rider_eta_offset"], "seq": spec["seq"]},
         }
 
@@ -81,7 +83,9 @@ class PandaVariant(Variant):
         return {
             "code": ext_id, "token": secrets.token_hex(8), "expeditionType": "delivery",
             "platformRestaurant": {"id": "sil-outlet-1"}, "createdAt": spec["t"],
-            "products": [{"remote_code": m, "quantity": q} for m, q in spec["items"]],
+            "products": [{"remote_code": it[0], "quantity": it[1],
+                          "toppings": [{"type": x["groupID"], "remote_code": x["id"]} for x in mods_to_modifiers(it[2])]
+                          if len(it) > 2 and it[2] else []} for it in spec["items"]],
             "sil": {"rider_eta_offset": spec["rider_eta_offset"], "seq": spec["seq"]},
         }
 

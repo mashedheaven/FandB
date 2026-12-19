@@ -5,6 +5,12 @@ foodpanda orders at the same time. It breaks every order into a task graph, pred
 and tells each worker what to do next ("right task, right person, right time"). It also
 **releases delivery orders just in time** for rider arrival instead of first-come-first-served.
 
+It ships with two shop types: a burger QSR, and a **bubble tea shop** with per-cup
+customisation (size, sugar, ice, toppings) and prep bins (tapioca pearls, brewed tea, cheese
+foam) that must be cooked ahead. Workers can follow it on a tablet or hands-free on **smart
+glasses**: a device-agnostic HUD that reads cup labels with the camera and catches wrong cups
+([docs/ar-glasses.md](docs/ar-glasses.md)).
+
 The repo implements phases 1–4 of the research plan:
 
 | Layer | What | Where |
@@ -15,6 +21,8 @@ The repo implements phases 1–4 of the research plan:
 | Employee app | React PWA: worker screen (one task + next up, reason codes, offline outbox), customer status board, manager console | [`employee-app/`](employee-app) |
 | B. SIL restaurant | Virtual clock, mock GrabFood/foodpanda partner APIs, order generator, virtual staff over the real WebSocket API, scenario runner | [`sil/`](sil), [`docker-compose.yml`](docker-compose.yml) |
 | Learning | Quantile gradient-boosting prep-time model, per-worker speed factors with shrinkage | [`kitchen_core/ml.py`](kitchen_core/ml.py), [`kitchen_core/predict.py`](kitchen_core/predict.py) |
+| Bubble tea | Per-cup recipes from modifiers, holding bins with shelf life, forecast vs reactive prep, 3-person roster, shaker/sealer/pot equipment | [`kitchen_core/boba.py`](kitchen_core/boba.py), [`kitchen_core/holding.py`](kitchen_core/holding.py) |
+| Smart glasses | Glass Protocol v1 gateway (HUD, cup/station QR sightings, wrong-cup block), glass simulator with 4 device profiles, camera QR reading, voice, WebXR AR | [`hub/glass.py`](hub/glass.py), [`employee-app/src/glass/`](employee-app/src/glass), [`docs/ar-glasses.md`](docs/ar-glasses.md) |
 
 The key design rule: **the SimPy lab and the hub import the same `kitchen_core.KitchenState`**,
 so the policy you test is the policy you ship.
@@ -23,8 +31,22 @@ so the policy you test is the policy you ship.
 
 ```bash
 python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
-.venv/bin/python -m pytest -q                       # 22 tests
+.venv/bin/python -m pytest -q                       # 39 tests
+(cd employee-app && npm install && npm run build)    # web app, served by the hub
 ```
+
+### Smart glasses demo (bubble tea)
+
+```bash
+scripts/demo-glass.sh w2 2       # bubble tea rush at 2x, you wear w2's glasses, bots run the rest
+```
+
+Open <http://localhost:8000/#/glass/w2>. Look around the simulated shop (drag, or ←→↑↓,
+1–6 for stations). Press **F** to pick up your cup (the camera reads its label and the step
+starts), **Enter** for done, **G** to grab a wrong cup and see the block, and **C** to confirm.
+Switch the device profile between monocular / binocular / spatial / lite, or choose
+**Real camera** on a phone and point it at labels printed from `#/labels`. Details and the
+protocol for native ports are in [docs/ar-glasses.md](docs/ar-glasses.md).
 
 ### Layer A – policy lab
 
@@ -39,7 +61,10 @@ PYTHONPATH=. .venv/bin/python -m sim.train_prep_model                       # ph
 Policies (`kitchen_core/policy.py`): `fcfs` (baseline), `spt`, `edd`, and ablations `fcfs_jit`,
 `atc_rules`, `atc_jit`, plus `hub` (everything). Scenarios (`kitchen_core/scenarios.py`):
 `normal_lunch`, `delivery_surge`, `staff_sick`, `fryer_down`, `catering`, `stockout`,
-`network_drop`, `platform_glitch`, `quiet`.
+`network_drop`, `platform_glitch`, `quiet`. Bubble tea: `boba_afternoon`, `boba_rush`,
+`boba_sealer_jam`, `boba_pearls_burnt`, `boba_quiet`. Try
+`--scenarios boba_afternoon --sweep prep_mode=reactive` to separate prep forecasting from
+scheduling.
 
 ### Layer B – contained virtual restaurant
 
@@ -123,6 +148,27 @@ replications, CRN, 95% paired CIs vs FCFS; both policies batch fries).
   (2) The predictor counted fryer/grill timer seconds as worker backlog, inflating ETAs and
   starting JIT orders late.
 
+### Bubble tea shop
+
+Full tables: [`docs/policy-lab-boba.md`](docs/policy-lab-boba.md) (12 replications, CRN, 95% paired
+CIs vs FCFS with a static reorder point for pearls/tea; both use the same two pearl pots).
+
+- **In a boba shop the bottleneck is prepared stock, not the order queue.** On the afternoon
+  peak, the hub's forecast-driven prep keeps pearls in stock (empty 40.6 → 5.6 min, with no
+  extra waste). Together with the scheduler, it cuts in-store mean wait 371 → 188 s, the p95
+  tail by 752 s, and rider wait by 101 s. Similar in the sealer-jam scenario.
+- **Prep forecasting is the essential piece.** The same hub with reactive "cook when it looks
+  low" prep is *worse* than FCFS for riders (+88 s), because JIT release delays starts in a
+  kitchen that keeps stalling on pearls. JIT alone (`fcfs_jit`) cuts food idle time by ~230 s
+  but adds ~30 s of rider wait here. Holding orders back only pays when stock is reliable.
+- A ruined pot of pearls (`boba_pearls_burnt`) can't be rescued by scheduling: results are not
+  significant, with very wide CIs. A 40-minute lead time is a 40-minute lead time.
+- **Smart glasses** ([`docs/sil-boba-glasses.md`](docs/sil-boba-glasses.md)): in a 45-min SIL
+  rush, the two glass-wearing bots verified 219 cup steps by camera and started 267 steps
+  hands-free. They picked up 5 wrong cups (5% injected rate) and the hub blocked all 5; the bot
+  without glasses sent 3 of 3 out wrong. The simulated camera always reads the label in hand,
+  so this shows the mechanism, not a real-world catch rate.
+
 **None of this is evidence about a real kitchen.** Task times are placeholders. Calibrate with
 time-and-motion data (30–50 observations per task family) and validate FCFS against observed ticket
 times (mean and p90 within ~10%) before comparing policies.
@@ -136,11 +182,15 @@ times (mean and p90 within ~10%) before comparing policies.
 - **Platform contracts are approximations** of the published GrabFood Partner API and the Delivery
   Hero Partner API, and times are virtual seconds. Verify every field against the official SDKs
   before requesting sandbox access, e.g. via an aggregator or POS partner.
-- **No holding bins / pre-cook.** Fries are cooked to order (batched). Modelling holding stock
-  is the next step for realism.
+- **Holding bins exist for the bubble tea shop only.** Burger fries are still cooked to order
+  (batched); a fries holding bin is a natural next step for that menu.
 - **CP-SAT re-planner and GNN dispatcher** are not implemented. Rules come first, and both should
   be benchmarked in `sim/` before they go anywhere near the hub.
-- **Wastage tracking** is out of scope by design.
+- **Wastage tracking** is out of scope by design. Holding bins do count portions that expire
+  (pearls past their shelf life), since that's part of the prep trade-off.
+- **Glasses are web-first.** The simulator, phone camera mode and the WebXR path are built; no
+  head-worn hardware was tested. Native ports implement the same protocol
+  ([docs/ar-glasses.md](docs/ar-glasses.md)).
 
 ## Before a real pilot
 

@@ -44,6 +44,10 @@ class PolicyConfig:
     switch_cost: float = 20.0
     micro_cap: int = 2
     micro_cap_window: float = 600.0
+    # holding bins / prep (bubble tea: pearls, tea, cheese foam)
+    prep_mode: str = "forecast"      # forecast | reactive
+    prep_buffer: float = 300.0       # forecast: cover lead time + this many seconds
+    prep_weight: float = 20.0        # ATC weight of prep orders (running out stalls many cups)
     # stability
     min_task_sec: float = 5.0
     channel_weights: dict = field(default_factory=dict)
@@ -55,7 +59,7 @@ class PolicyConfig:
 # Everyone batches what is already waiting ("drop whatever fries are queued"), as real
 # fry cooks do. Baselines have no JIT, so nothing is held back; the hub additionally
 # lets held delivery tasks due within ``batch_window`` join a basket early.
-_GREEDY = dict(batching=True)
+_GREEDY = dict(batching=True, prep_mode="reactive")
 
 PRESETS: dict[str, PolicyConfig] = {
     # Baseline: what most kitchens do today
@@ -78,6 +82,8 @@ def get_policy(name: str, **overrides) -> PolicyConfig:
 
 
 def w_max(order: Order, cfg: PolicyConfig) -> float:
+    if order.channel.is_internal:
+        return math.inf          # prep urgency comes from the bin's time-to-empty instead
     return cfg.W_max_delivery if order.is_delivery else cfg.W_max_instore
 
 
@@ -127,6 +133,8 @@ def sort_key(s: float, order: Order) -> tuple:
 
 
 def reason_code(task: Task, order: Order, now: float, s: float, cfg: PolicyConfig) -> str:
+    if order.channel.is_internal:
+        return order.note or "Prep"
     wait = now - order.placed_at
     if math.isinf(s):
         return f"Waiting {wait/60:.0f} min - top priority"
