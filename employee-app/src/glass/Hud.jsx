@@ -36,6 +36,26 @@ function Alert({ a }) {
   return <div className={`g-alert lv-${a.level}`}>{a.level === "error" ? "⚠ " : a.level === "ok" ? "" : "ℹ "}{a.text}</div>;
 }
 
+// Passthrough headsets can draw opaque panels, so the wrong-cup block becomes a card that
+// shows the cup in hand next to the one the step is for. See-through optics keep the stroke alert.
+function WrongCup({ pc, focus, onAction }) {
+  const need = focus?.cup?.code === pc.expected ? focus.cup : null;
+  return (
+    <div className="g-wrong" role="alert">
+      <div className="t">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M12 3l10 18H2z" /><path d="M12 10v4M12 17.5h.01" /></svg>
+        Wrong cup?
+      </div>
+      <div className="pair">
+        <div><span>Holding</span><b>{pc.seen}</b></div>
+        <div className="need"><span>Step is for</span><b>{pc.expected}{need && need.of > 1 ? ` · ${need.unit}/${need.of}` : ""}</b>{need && <span>{need.summary}</span>}</div>
+      </div>
+      <div className="say">Pick up {pc.expected} or say “confirm”.</div>
+      <div className="g-actions"><button className="ghost" onClick={() => onAction("confirm")}>Confirm (C)</button></div>
+    </div>
+  );
+}
+
 function Timers({ hud, now }) {
   if (!hud?.timers?.length) return null;
   return (
@@ -183,13 +203,12 @@ export default function Hud({ hud, profile, now, online, queued, toasts, voice, 
           <Toasts toasts={toasts} />
         </div>
         <div className="g-panel now">
-          <Alert a={alert} />
+          {hud?.pending_confirm ? <WrongCup pc={hud.pending_confirm} focus={hud.focus} onAction={onAction} /> : <Alert a={alert} />}
           <FocusCard hud={hud} now={now} chipsMax={p.chips} big />
           <Timers hud={hud} now={now} />
           <div className="g-actions">
             {hud?.focus && <button onClick={() => onAction(hud.focus.state === "assigned" ? "start" : "done")}>
               {hud.focus.state === "assigned" ? "Start" : "Done"}</button>}
-            {hud?.pending_confirm && <button className="warn" onClick={() => onAction("confirm")}>Confirm</button>}
             <button className="ghost" onClick={() => onAction("repeat")}>Repeat</button>
             {hud?.focus?.state === "assigned" && <button className="ghost" onClick={() => onAction("decline")}>Can't now</button>}
           </div>

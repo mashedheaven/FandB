@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { HubClock, api, wsUrl } from "../api.js";
+import { Back } from "../ui.jsx";
 import { detectCapabilities, suggestProfile } from "./capabilities.js";
 import Hud, { fmt, shopClock } from "./Hud.jsx";
 import { PROFILES, PROFILE_ORDER } from "./profiles.js";
@@ -298,7 +299,7 @@ export default function GlassSim({ workerId }) {
     <main className={`glass-sim ${sideOpen ? "" : "side-closed"}`}>
       <aside className="gs-side">
         <header>
-          <a href="#/" className="back">‹</a>
+          <Back />
           <div><b>Glass simulator</b><div className="muted">wearing as {hud?.worker?.name || workerId}</div></div>
         </header>
 
@@ -345,7 +346,7 @@ export default function GlassSim({ workerId }) {
             </div>
             <div className="gs-row">
               <button disabled={!focusCup} onClick={() => lookAtCup(focusCup)}>Pick up my cup (F)</button>
-              <button onClick={lookAtWrongCup}>Grab a wrong cup (G)</button>
+              <button className="wrong" onClick={lookAtWrongCup}>Grab a wrong cup (G)</button>
               {holding && <button onClick={putDown}>Put down {holding}</button>}
             </div>
           </>
