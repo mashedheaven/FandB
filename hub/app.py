@@ -326,7 +326,8 @@ class Hub:
             rows.append({"code": o.short_code, "channel": o.channel.value, "status": o.status.value,
                          "eta": None if o.ready_at else now + o.pred_p50, "placed_at": o.placed_at,
                          "ready_at": o.ready_at})
-        return {"type": "board", "now": now, "scale": self.scale(), "orders": rows[-60:]}
+        return {"type": "board", "now": now, "scale": self.scale(), "clock_base_hour": self.start_hour,
+                "orders": rows[-60:]}
 
     def metrics(self) -> dict:
         m = order_metrics(self.records.values())
